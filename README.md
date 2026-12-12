@@ -3,7 +3,7 @@
 
 SudoWorkout is a backend portfolio project built with **.NET 8**, **ASP.NET Core Minimal APIs**, and **Microservices Architecture**.
 
-The system separates workout planning and training session management into independent services, each owning its own database.
+The system separates workout planning, training session management and member notifications into independent services, each owning its own data.
 
 It demonstrates practical backend engineering concepts, including service-to-service communication, database isolation, asynchronous messaging, the Outbox Pattern, Docker containerization, and automated testing.
 
@@ -26,7 +26,7 @@ It demonstrates practical backend engineering concepts, including service-to-ser
 
 ## 🏗️ System Architecture
 
-The application follows a Microservices Architecture, separating responsibilities into two independent services.
+The application follows a Microservices Architecture, separating responsibilities into three independent services.
 
 ```text
                    Client
@@ -54,8 +54,10 @@ The application follows a Microservices Architecture, separating responsibilitie
                             RabbitMQ
                                 |
                                 v
-                     Event Consumers
-                     (Future Extension)
+                     NotificationService
+                                |
+                                v
+                   Retry queue / Dead-letter queue
 ```
 
 ### Architecture Principles
@@ -167,6 +169,49 @@ TrainingService communicates with WorkoutService through an HTTP Client to retri
 
 ---
 
+### 3. NotificationService
+
+<badge color="success">Implemented</badge>
+
+**Responsibility:** Consumes `TrainingSessionCompleted` events and turns them into member notifications. It owns no database and exposes no business API; it is a pure consumer with a health endpoint.
+
+#### What it does with a message
+
+| Step | Behaviour |
+|---|---|
+| Decode | Deserialises the payload into its own copy of the event contract and validates the required fields |
+| Deduplicate | Skips an event that was already handled (keyed by `EventId`) |
+| Render | Builds the notification text from the event (template lives in `TrainingSessionCompletedNotificationRenderer`) |
+| Deliver | Sends through `INotificationChannel`; the shipped channel writes a structured log line, a real channel (email, push, SMS) plugs in behind the same interface |
+| Acknowledge | Acks only after the delivery succeeded |
+
+#### Failure handling
+
+| Situation | Result |
+|---|---|
+| Invalid payload (bad JSON, missing fields) | Straight to the dead-letter queue, with `x-last-error`; no pointless retries |
+| Delivery failure | Republished to the retry queue with `x-retry-count`, redelivered after `RetryDelayMilliseconds` |
+| Retries exhausted (`MaxRetries`) | Moved to the dead-letter queue with `x-last-error` |
+| Broker connection lost | The consumer reconnects in a loop instead of stopping the process |
+
+#### Endpoints
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/` | Service info |
+| GET | `/health` | `200` while the consumer holds a broker connection, `503` when it does not, plus delivery and dead-letter counters |
+
+#### Configuration
+
+| Key | Default | Meaning |
+|---|---|---|
+| `RabbitMQ:PrefetchCount` | `10` | Unacknowledged messages the broker may push |
+| `RabbitMQ:MaxRetries` | `3` | Delivery attempts before dead-lettering |
+| `RabbitMQ:RetryDelayMilliseconds` | `10000` | Delay before a retry is redelivered |
+| `RabbitMQ:ReconnectDelayMilliseconds` | `5000` | Delay before reconnecting to the broker |
+
+---
+
 ## 📨 Asynchronous Messaging & RabbitMQ
 
 SudoWorkout uses **RabbitMQ** for asynchronous event publishing, allowing services to communicate through events without requiring direct synchronous communication for every operation.
@@ -187,9 +232,14 @@ The event contains:
 
 ### RabbitMQ Configuration
 
-- Exchange: `sudo-workout.events`
-- Queue: `notification.training-session-completed`
+| Purpose | Exchange | Queue | Routing key |
+|---|---|---|---|
+| Main | `sudo-workout.events` | `notification.training-session-completed` | `training.session.completed` |
+| Retry (TTL, then back to main) | `sudo-workout.retry` | `notification.training-session-completed.retry` | `training.session.completed.retry` |
+| Dead letter | `sudo-workout.dead-letter` | `notification.training-session-completed.dlq` | `training.session.completed.dead` |
+
 - Client Library: `RabbitMQ.Client`
+- Delivery guarantee: at-least-once. The consumer deduplicates on `EventId`, so a redelivery does not notify the member twice.
 
 ### Outbox Pattern
 
@@ -201,7 +251,9 @@ A publisher subsequently retrieves pending events from the Outbox and publishes 
 
 This approach helps prevent inconsistencies between database updates and message publishing.
 
-**Messaging scope:** Event publishing and Outbox infrastructure are implemented. A separate NotificationService consumer is a planned extension.
+**Messaging scope:** Event publishing and Outbox infrastructure are implemented in TrainingService, and NotificationService consumes the events with retry and dead-letter handling.
+
+**Current limits:** the shipped delivery channel writes structured log lines (no email/SMS provider is configured), and the duplicate check lives in process memory, so it resets on restart and is not shared between replicas.
 
 ---
 
@@ -279,6 +331,7 @@ docker compose up --build
 | SQL Server | 1433 |
 | WorkoutService | 8080 |
 | TrainingService | 8081 |
+| NotificationService | 8082 |
 | RabbitMQ AMQP | 5672 |
 | RabbitMQ Management UI | 15672 |
 
@@ -373,6 +426,9 @@ The solution includes unit and integration tests for both services.
 tests/
 ├── WorkoutService.Tests/
 └── TrainingService.Tests/
+
+NotificationService.Tests/
+└── Tests/        (handler, renderer, idempotency, retry headers, health)
 ```
 
 ### Running Tests
@@ -432,13 +488,15 @@ TrainingService/
 - Members are identified using `Guid` values.
 - There is currently no dedicated User or Identity Service.
 - Authentication and authorization have not yet been implemented.
-- NotificationService is planned but not yet implemented.
+- NotificationService consumes `TrainingSessionCompleted` events with retry, dead-letter and duplicate handling; its delivery channel is a structured log by default.
 
 ---
 
 ## 🚀 Future Improvements
 
-- Implement a dedicated NotificationService to consume RabbitMQ events.
+- Replace the log-based notification channel with a real provider (email or push) and add member contact details.
+- Move the duplicate check from process memory to a durable store so it survives restarts and works across replicas.
+- Add per-attempt exponential backoff by using one retry queue per delay step.
 - Add authentication and authorization using JWT or Keycloak.
 - Introduce a dedicated Member/User Service.
 - Track actual completed sets and reps.
